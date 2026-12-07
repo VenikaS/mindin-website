@@ -4,7 +4,11 @@ import { motion } from "framer-motion";
 import { Brain, Heart, Sparkles, Smile, Shield, Compass, Sprout, Mail } from "lucide-react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
-import { formatRupees, therapyServices } from "@/lib/therapy-pricing";
+import {
+  formatRupees,
+  oneOnOneSupervision,
+  therapyServices,
+} from "@/lib/therapy-pricing";
 
 export interface ServiceItem {
   slug: string;
@@ -263,6 +267,10 @@ export default function ServicesPage() {
                   <h3 className="text-text-navy text-lg font-bold">One-on-one Supervision</h3>
                   <p className="text-text-charcoal/80 text-sm leading-relaxed">
                     The initial sessions will begin with getting to know about you, your therapy style and the challenges and/or biases you maybe encountering in your clinical practice. Thereafter, you and I will be discussing in detail the clinical cases that you maybe feeling stuck with or unsure about. The purpose of this space is to enable you to reflect on your work as a therapist, develop in-depth understanding about your client’s concerns and to be able to enhance your clinical skills through support and guidance.
+                  </p>
+                  <p className="text-sm font-semibold text-text-navy">
+                    Online · {oneOnOneSupervision.duration} ·{" "}
+                    {formatRupees(oneOnOneSupervision.onlinePrice)}
                   </p>
                 </div>
                 <div className="flex flex-col sm:flex-row gap-3 pt-2">

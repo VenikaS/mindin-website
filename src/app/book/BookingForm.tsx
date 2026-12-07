@@ -1,15 +1,21 @@
 "use client";
 
 import React from "react";
-import { useRouter } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
-import { Brain, Heart, Smile, Sparkles, AlertTriangle, ShieldCheck, Video, MapPin, Phone, ArrowRight, ArrowLeft, ChevronLeft, ChevronRight } from "lucide-react";
+import { Brain, Heart, Smile, Sparkles, ShieldCheck, Video, MapPin, ArrowRight, ArrowLeft, ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
-import { client } from "@/sanity/client";
-import { bookingSlotsQuery } from "@/sanity/queries";
-import { SanityBookingSlot } from "@/sanity/types";
-import { formatRupees, getTherapyService } from "@/lib/therapy-pricing";
+import {
+  CalendarApiError,
+  getPublicSlots,
+  submitLandingLead,
+  type PublicSlotsResponse,
+} from "@/lib/calendar-api";
+import {
+  formatRupees,
+  getTherapyService,
+  oneOnOneSupervision,
+} from "@/lib/therapy-pricing";
 
 const services = [
   { id: "individual", title: "Individual Therapy", desc: "One-on-one session for personal growth & healing.", icon: Brain },
@@ -23,8 +29,44 @@ const formats = [
   { id: "in-person", title: "In-Person Consultation", desc: "At Saraswati Clinic, Sector 46, Noida.", icon: MapPin },
 ];
 
+function formatSlotTime(dateTime: string, timeZone: string) {
+  return new Intl.DateTimeFormat("en-IN", {
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone,
+  }).format(new Date(dateTime));
+}
+
+function bookingErrorMessage(error: unknown, fallback: string) {
+  if (error instanceof CalendarApiError) {
+    if (error.status === 401) {
+      return "Admin sign-in is required.";
+    }
+
+    if (error.detail !== undefined && error.message) {
+      return error.message;
+    }
+
+    switch (error.status) {
+      case 401:
+        return "Admin sign-in is required.";
+      case 404:
+        return "The organization or requested booking could not be found.";
+      case 409:
+        return "This slot is no longer available. Please choose another time.";
+      case 422:
+        return "Please check the booking details and try again.";
+      case 502:
+        return "Calendar availability is temporarily unavailable. Please try again.";
+      default:
+        return fallback;
+    }
+  }
+
+  return error instanceof Error ? error.message : fallback;
+}
+
 export default function BookingForm({ initialService }: { initialService?: string }) {
-  const router = useRouter();
   const selectedInitialService = services.find((service) => service.id === initialService)?.id ?? "";
   const [step, setStep] = React.useState(selectedInitialService ? 2 : 1);
   const isSubmittingRef = React.useRef(false);
@@ -39,16 +81,42 @@ export default function BookingForm({ initialService }: { initialService?: strin
     phone: "",
     goals: "",
   });
+  const [availableDates, setAvailableDates] = React.useState<
+    { id: string; label: string; isWeekend: boolean }[]
+  >([]);
+  const [slotsRevision, setSlotsRevision] = React.useState(0);
+  const [slotResult, setSlotResult] = React.useState<{
+    date: string;
+    revision: number;
+    data?: PublicSlotsResponse;
+    error?: string;
+  } | null>(null);
+  const [formErrors, setFormErrors] = React.useState<Record<string, string>>({});
+  const [submitError, setSubmitError] = React.useState("");
+  const [requestReceived, setRequestReceived] = React.useState(false);
   const selectedTherapy = getTherapyService(formData.service);
+  const isSupervision = formData.service === "supervision";
+  const selectedDuration =
+    selectedTherapy?.duration ??
+    (isSupervision ? oneOnOneSupervision.duration : undefined);
   const selectedFormatPrice =
     formData.format === "online"
-      ? selectedTherapy?.onlinePrice
+      ? selectedTherapy?.onlinePrice ??
+        (isSupervision ? oneOnOneSupervision.onlinePrice : undefined)
       : formData.format === "in-person"
         ? selectedTherapy?.inPersonPrice
         : undefined;
-
-  const [availableDates, setAvailableDates] = React.useState<{ id: string; label: string; isWeekend: boolean }[]>([]);
-  const [dbSlots, setDbSlots] = React.useState<SanityBookingSlot[]>([]);
+  const availableFormats = isSupervision
+    ? formats.filter((format) => format.id === "online")
+    : formats;
+  const hasCurrentSlotResult =
+    slotResult?.date === formData.date && slotResult.revision === slotsRevision;
+  const slotsForSelectedDate = hasCurrentSlotResult ? slotResult.data : undefined;
+  const slotsError = hasCurrentSlotResult ? slotResult.error : undefined;
+  const isLoadingSlots = Boolean(formData.date) && !hasCurrentSlotResult;
+  const selectedSlot = slotsForSelectedDate?.slots.find(
+    (slot) => slot.start_time === formData.time
+  );
 
   React.useEffect(() => {
     const datesList = [];
@@ -77,124 +145,63 @@ export default function BookingForm({ initialService }: { initialService?: strin
   }, []);
 
   React.useEffect(() => {
-    async function loadSlots() {
-      try {
-        const todayStr = new Date().toISOString().split("T")[0];
-        const fetched = await client.fetch<SanityBookingSlot[]>(bookingSlotsQuery, { today: todayStr });
-        setDbSlots(fetched || []);
-      } catch (error) {
-        console.error("Error loading booking slots from Sanity:", error);
-      }
+    if (!formData.date) {
+      return;
     }
-    loadSlots();
-  }, []);
+    const date = formData.date;
+    const revision = slotsRevision;
+    let active = true;
 
-  // Group slots by date
-  const sanityDatesList = React.useMemo(() => {
-    if (dbSlots.length === 0) return [];
-    
-    // Get unique dates
-    const uniqueDates = Array.from(new Set(dbSlots.map(s => s.date))).sort();
-    
-    const daysOfWeek = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    
-    return uniqueDates.map(dateStr => {
-      const parts = dateStr.split("-");
-      const parsedDate = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-      const dayName = daysOfWeek[parsedDate.getDay()];
-      const monthName = months[parsedDate.getMonth()];
-      const dayNum = parsedDate.getDate();
-      
-      return {
-        id: dateStr,
-        label: `${dayName}, ${monthName} ${dayNum}`,
-        isWeekend: parsedDate.getDay() === 0 || parsedDate.getDay() === 6
-      };
-    });
-  }, [dbSlots]);
-
-  const datesToDisplay = dbSlots.length > 0 ? sanityDatesList : availableDates;
-
-  // Helper to parse time string into minutes for sorting
-  const timeToMinutes = (timeStr: string) => {
-    const [time, modifier] = timeStr.split(" ");
-    let [hours, minutes] = time.split(":").map(Number);
-    if (hours === 12) {
-      hours = 0;
-    }
-    if (modifier === "PM") {
-      hours += 12;
-    }
-    return hours * 60 + minutes;
-  };
-
-  // Helper to turn minutes back to formatted time string
-  const minutesToTime = (mins: number) => {
-    let hours = Math.floor(mins / 60);
-    const minutes = mins % 60;
-    const modifier = hours >= 12 ? "PM" : "AM";
-    if (hours > 12) {
-      hours -= 12;
-    }
-    if (hours === 0) {
-      hours = 12;
-    }
-    const minsStr = String(minutes).padStart(2, "0");
-    const hoursStr = String(hours).padStart(2, "0");
-    return `${hoursStr}:${minsStr} ${modifier}`;
-  };
-
-  // Helper to generate slots dynamically
-  const generateSlots = (
-    startTimeStr: string,
-    endTimeStr: string,
-    sessionDuration: number = 60,
-    gapDuration: number = 15
-  ): string[] => {
-    const startMins = timeToMinutes(startTimeStr);
-    const endMins = timeToMinutes(endTimeStr);
-    const slots: string[] = [];
-
-    let current = startMins;
-    while (current + sessionDuration <= endMins) {
-      slots.push(minutesToTime(current));
-      current += sessionDuration + gapDuration;
-    }
-    return slots;
-  };
-
-  // Derive all times with booking status for the selected date
-  const dateTimes = React.useMemo(() => {
-    if (dbSlots.length > 0) {
-      const slotDoc = dbSlots.find(s => s.date === formData.date);
-      if (slotDoc) {
-        let timesList = slotDoc.times || [];
-        if (timesList.length === 0 && slotDoc.startTime && slotDoc.endTime) {
-          timesList = generateSlots(
-            slotDoc.startTime,
-            slotDoc.endTime,
-            selectedTherapy?.durationMinutes ?? slotDoc.sessionDuration ?? 60,
-            slotDoc.gapDuration || 15
-          );
+    getPublicSlots(date)
+      .then((data) => {
+        if (active) {
+          setSlotResult({ date, revision, data });
         }
-        const available = timesList.map(t => ({ time: t, isBooked: false }));
-        const booked = (slotDoc.bookedTimes || []).map(t => ({ time: t, isBooked: true }));
-        return [...available, ...booked].sort((a, b) => timeToMinutes(a.time) - timeToMinutes(b.time));
-      }
-      return [];
-    }
-    
-    // Fallback behavior
-    const selectedDateObj = availableDates.find(d => d.id === formData.date);
-    const isWeekend = selectedDateObj?.isWeekend || false;
-    const fallbackList = isWeekend
-      ? ["10:00 AM", "11:30 AM", "01:00 PM", "02:30 PM"]
-      : ["11:00 AM", "12:30 PM", "02:00 PM", "03:30 PM", "05:00 PM", "06:30 PM", "08:00 PM"];
-    return fallbackList.map(t => ({ time: t, isBooked: false }));
-  }, [dbSlots, formData.date, formData.service, availableDates, selectedTherapy]);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setSlotResult({
+            date,
+            revision,
+            error: bookingErrorMessage(error, "Unable to load available slots."),
+          });
+        }
+      });
 
-  const [formErrors, setFormErrors] = React.useState<Record<string, string>>({});
+    return () => {
+      active = false;
+    };
+  }, [formData.date, slotsRevision]);
+
+  React.useEffect(() => {
+    if (!formData.date || requestReceived) {
+      return;
+    }
+
+    const refreshSlots = () => {
+      setSlotsRevision((revision) => revision + 1);
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refreshSlots();
+      }
+    };
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        refreshSlots();
+      }
+    };
+    const intervalId = window.setInterval(refreshSlots, 30_000);
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pageshow", handlePageShow);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pageshow", handlePageShow);
+    };
+  }, [formData.date, requestReceived]);
 
   const [currentMonth, setCurrentMonth] = React.useState(new Date().getMonth());
   const [currentYear, setCurrentYear] = React.useState(new Date().getFullYear());
@@ -242,12 +249,10 @@ export default function BookingForm({ initialService }: { initialService?: strin
     return days;
   }, [currentMonth, currentYear]);
 
-  const isDateSelectable = React.useCallback((dateStr: string) => {
-    if (dbSlots.length > 0) {
-      return dbSlots.some(s => s.date === dateStr && s.times && s.times.length > 0);
-    }
-    return availableDates.some(d => d.id === dateStr);
-  }, [dbSlots, availableDates]);
+  const isDateSelectable = React.useCallback(
+    (dateStr: string) => availableDates.some((date) => date.id === dateStr),
+    [availableDates]
+  );
 
   const prevMonth = () => {
     if (currentMonth === 0) {
@@ -285,6 +290,16 @@ export default function BookingForm({ initialService }: { initialService?: strin
         alert("Please select a time.");
         return;
       }
+      if (isLoadingSlots) {
+        setSubmitError("Please wait while the latest slots load.");
+        return;
+      }
+      if (!selectedSlot || selectedSlot.status !== "available") {
+        setSubmitError("This slot is no longer available. Please choose another time.");
+        setSlotsRevision((revision) => revision + 1);
+        return;
+      }
+      setSubmitError("");
     }
     if (step === 4) {
       const errors: Record<string, string> = {};
@@ -313,63 +328,51 @@ export default function BookingForm({ initialService }: { initialService?: strin
       return;
     }
 
+    if (!selectedSlot || selectedSlot.status !== "available") {
+      setSubmitError("This slot is no longer available. Please choose another time.");
+      setSlotsRevision((revision) => revision + 1);
+      setStep(3);
+      return;
+    }
+
     isSubmittingRef.current = true;
     setIsSubmitting(true);
-
-    const submittedAt = new Date().toISOString();
-    
-    const webhookUrl = process.env.NEXT_PUBLIC_GOOGLE_SHEETS_WEBHOOK_URL || "";
-    if (webhookUrl) {
-      try {
-        await fetch(webhookUrl, {
-          method: "POST",
-          headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({
-            submitted_at: submittedAt,
-            name: formData.name,
-            email: formData.email,
-            phone: formData.phone,
-            service: formData.service,
-            format: formData.format,
-            date: formData.date,
-            time: formData.time,
-            goals: formData.goals,
-          }),
-        });
-      } catch (err) {
-        console.error("Failed to sync booking data with Google Sheets:", err);
-      }
-    }
+    setSubmitError("");
 
     try {
-      const crmResponse = await fetch("/api/crm/leads", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: formData.name,
-          email: formData.email,
-          phone: formData.phone,
-          source: "landing_page",
-          notes: [
-            "Booking form submitted",
-            `Submitted At: ${submittedAt}`,
-            `Service: ${formData.service || "N/A"}`,
-            `Format: ${formData.format || "N/A"}`,
-            `Date: ${formData.date || "N/A"}`,
-            `Time: ${formData.time || "N/A"}`,
-            `Goals: ${formData.goals || "N/A"}`,
-          ].join("\n"),
-        }),
+      await submitLandingLead({
+        name: formData.name,
+        email: formData.email,
+        phone: formData.phone,
+        notes: [
+          `Service: ${services.find((service) => service.id === formData.service)?.title ?? formData.service}`,
+          `Format: ${formats.find((format) => format.id === formData.format)?.title ?? formData.format}`,
+          `Date: ${formData.date}`,
+          `Time: ${formatSlotTime(
+            selectedSlot.start_time,
+            slotsForSelectedDate?.timezone ?? "Asia/Kolkata"
+          )} (${slotsForSelectedDate?.timezone ?? "Asia/Kolkata"})`,
+          ...(formData.goals.trim() ? [`Message: ${formData.goals.trim()}`] : []),
+        ].join("\n"),
+        requested_slot: {
+          start_time: selectedSlot.start_time,
+          end_time: selectedSlot.end_time,
+        },
       });
-
-      if (!crmResponse.ok) {
-        console.error("Failed to sync booking data with CRM:", await crmResponse.text());
+      setRequestReceived(true);
+      setSlotsRevision((revision) => revision + 1);
+    } catch (error) {
+      setSubmitError(
+        bookingErrorMessage(error, "Unable to submit your request. Please try again.")
+      );
+      if (error instanceof CalendarApiError && error.status === 409) {
+        setSlotsRevision((revision) => revision + 1);
+        setStep(3);
       }
-    } catch (err) {
-      console.error("Failed to sync booking data with CRM:", err);
+    } finally {
+      isSubmittingRef.current = false;
+      setIsSubmitting(false);
     }
-    
-    router.push("/thank-you?format=" + formData.format);
   };
 
   const progressPercent = Math.round((step / 5) * 100);
@@ -409,7 +412,23 @@ export default function BookingForm({ initialService }: { initialService?: strin
             </div>
           </div>
 
+          {requestReceived ? (
+            <div
+              role="status"
+              className="rounded-3xl border border-primary/10 bg-surface-pearl p-8 text-center text-lg font-semibold text-text-navy"
+            >
+              Request received. We’ll send a calendar invitation once your session is confirmed.
+            </div>
+          ) : (
           <form onSubmit={handleSubmit} className="min-h-[300px] flex flex-col justify-between">
+            {submitError && (
+              <p
+                role="alert"
+                className="mb-6 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800"
+              >
+                {submitError}
+              </p>
+            )}
             <div>
               <AnimatePresence mode="wait">
                 {step === 1 && (
@@ -425,16 +444,37 @@ export default function BookingForm({ initialService }: { initialService?: strin
                       {services.map((item) => {
                         const IconComp = item.icon;
                         const pricing = getTherapyService(item.id);
+                        const duration =
+                          pricing?.duration ??
+                          (item.id === "supervision"
+                            ? oneOnOneSupervision.duration
+                            : undefined);
                         return (
                           <div
                             key={item.id}
-                            onClick={() => setFormData((current) => ({ ...current, service: item.id }))}
+                            onClick={() =>
+                              setFormData((current) => ({
+                                ...current,
+                                service: item.id,
+                                format:
+                                  current.service === item.id
+                                    ? current.format
+                                    : "",
+                              }))
+                            }
                             role="button"
                             tabIndex={0}
                             onKeyDown={(event) => {
                               if (event.key === "Enter" || event.key === " ") {
                                 event.preventDefault();
-                                setFormData((current) => ({ ...current, service: item.id }));
+                                setFormData((current) => ({
+                                  ...current,
+                                  service: item.id,
+                                  format:
+                                    current.service === item.id
+                                      ? current.format
+                                      : "",
+                                }));
                               }
                             }}
                             className={`p-6 rounded-2xl border-2 cursor-pointer transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
@@ -446,15 +486,22 @@ export default function BookingForm({ initialService }: { initialService?: strin
                             <IconComp className="w-6 h-6 text-primary mb-3" />
                             <h4 className="font-semibold text-text-navy text-base mb-1">{item.title}</h4>
                             <p className="text-xs text-text-charcoal/70">{item.desc}</p>
-                            {pricing && (
+                            {pricing ? (
                               <div className="mt-3 border-t border-primary/10 pt-3 text-xs text-text-charcoal/75">
-                                <p>Duration: {pricing.duration}</p>
+                                <p>Duration: {duration}</p>
                                 <p className="mt-1">
                                   Online {formatRupees(pricing.onlinePrice)} · In-person{" "}
                                   {formatRupees(pricing.inPersonPrice)}
                                 </p>
                               </div>
-                            )}
+                            ) : item.id === "supervision" ? (
+                              <div className="mt-3 border-t border-primary/10 pt-3 text-xs text-text-charcoal/75">
+                                <p>Duration: {duration}</p>
+                                <p className="mt-1">
+                                  Online {formatRupees(oneOnOneSupervision.onlinePrice)}
+                                </p>
+                              </div>
+                            ) : null}
                           </div>
                         );
                       })}
@@ -472,10 +519,16 @@ export default function BookingForm({ initialService }: { initialService?: strin
                   >
                     <h2 className="text-2xl font-display text-text-navy">How would you like to Connect?</h2>
                     <div className="space-y-4">
-                      {formats.map((item) => {
+                      {availableFormats.map((item) => {
                         const IconComp = item.icon;
                         const pricing = selectedTherapy;
-                        const price = item.id === "online" ? pricing?.onlinePrice : pricing?.inPersonPrice;
+                        const price =
+                          item.id === "online"
+                            ? pricing?.onlinePrice ??
+                              (isSupervision
+                                ? oneOnOneSupervision.onlinePrice
+                                : undefined)
+                            : pricing?.inPersonPrice;
                         return (
                           <div
                             key={item.id}
@@ -500,9 +553,9 @@ export default function BookingForm({ initialService }: { initialService?: strin
                             <div>
                               <h4 className="font-semibold text-text-navy text-base">{item.title}</h4>
                               <p className="text-xs text-text-charcoal/70 mt-0.5">{item.desc}</p>
-                              {price !== undefined && pricing && (
+                              {price !== undefined && selectedDuration && (
                                 <p className="mt-2 text-sm font-semibold text-text-navy">
-                                  {formatRupees(price)} · {pricing.duration}
+                                  {formatRupees(price)} · {selectedDuration}
                                 </p>
                               )}
                             </div>
@@ -593,30 +646,87 @@ export default function BookingForm({ initialService }: { initialService?: strin
                       {/* Right: Time Selection */}
                       <div className="md:col-span-5 space-y-4">
                         <h2 className="text-xl font-display text-text-navy">Available slots</h2>
+                        {slotsForSelectedDate && (
+                          <p className="text-xs text-text-charcoal/60">
+                            Times shown in {slotsForSelectedDate.timezone}
+                          </p>
+                        )}
                         {formData.date ? (
-                          dateTimes.length > 0 ? (
+                          isLoadingSlots ? (
+                            <p className="text-sm text-text-charcoal/70 bg-surface-pearl border border-primary/5 rounded-2xl p-5 text-center">
+                              Loading available slots...
+                            </p>
+                          ) : slotsError ? (
+                            <div
+                              role="alert"
+                              className="space-y-3 rounded-2xl border border-red-200 bg-red-50 p-5 text-center text-sm text-red-800"
+                            >
+                              <p>{slotsError}</p>
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                onClick={() =>
+                                  setSlotsRevision((revision) => revision + 1)
+                                }
+                              >
+                                Retry
+                              </Button>
+                            </div>
+                          ) : slotsForSelectedDate &&
+                            slotsForSelectedDate.slots.length > 0 ? (
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-[360px] overflow-y-auto pr-1">
-                              {dateTimes.map((item) => (
-                                <button
-                                  key={item.time}
-                                  type="button"
-                                  disabled={item.isBooked}
-                                  onClick={() => setFormData({ ...formData, time: item.time })}
-                                  className={`p-3 rounded-xl border-2 text-center font-medium transition-all w-full ${
-                                    item.isBooked
-                                      ? "border-neutral-200 bg-neutral-100 text-neutral-400 cursor-not-allowed opacity-60"
-                                      : formData.time === item.time
-                                      ? "border-primary bg-primary text-white cursor-pointer"
-                                        : "border-primary/10 bg-primary-light/30 hover:bg-primary-light/60 hover:border-primary/50 text-text-charcoal cursor-pointer"
-                                  }`}
-                                >
-                                  {item.time} {item.isBooked && <span className="text-[10px] block text-neutral-400">(Booked)</span>}
-                                </button>
-                              ))}
+                              {slotsForSelectedDate.slots.map((slot) => {
+                                const canSelect = slot.status === "available";
+                                const statusLabel =
+                                  slot.status === "booked"
+                                    ? "Booked"
+                                    : slot.status === "pending"
+                                      ? "Pending"
+                                      : slot.status === "unavailable"
+                                        ? "Unavailable"
+                                        : "";
+
+                                return (
+                                  <button
+                                    key={slot.start_time}
+                                    type="button"
+                                    disabled={!canSelect}
+                                    aria-pressed={formData.time === slot.start_time}
+                                    onClick={() => {
+                                      setFormData((current) => ({
+                                        ...current,
+                                        time: slot.start_time,
+                                      }));
+                                      setSubmitError("");
+                                    }}
+                                    className={`p-3 rounded-xl border-2 text-center font-medium transition-all w-full ${
+                                      !canSelect
+                                        ? "border-neutral-200 bg-neutral-100 text-neutral-400 cursor-not-allowed opacity-60"
+                                        : formData.time === slot.start_time
+                                          ? "border-primary bg-primary text-white cursor-pointer"
+                                          : "border-primary/10 bg-primary-light/30 hover:bg-primary-light/60 hover:border-primary/50 text-text-charcoal cursor-pointer"
+                                    }`}
+                                  >
+                                    {formatSlotTime(
+                                      slot.start_time,
+                                      slotsForSelectedDate.timezone
+                                    )}
+                                    {statusLabel && (
+                                      <span className="block text-[10px]">
+                                        ({statusLabel})
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
                             </div>
                           ) : (
                             <p className="text-sm text-text-charcoal/70 bg-surface-pearl border border-primary/5 rounded-2xl p-5 text-center">
-                              No slots available for this date.
+                              {!slotsForSelectedDate?.schedule_configured
+                                ? "No schedule is configured for this date."
+                                : !slotsForSelectedDate.calendar_connected
+                                  ? "Calendar availability is temporarily unavailable."
+                                  : "No slots available for this date."}
                             </p>
                           )
                         ) : (
@@ -720,20 +830,27 @@ export default function BookingForm({ initialService }: { initialService?: strin
                           {formats.find((format) => format.id === formData.format)?.title ?? formData.format}
                         </span>
                       </div>
-                      {selectedTherapy && selectedFormatPrice !== undefined && (
-                          <div className="flex justify-between border-b border-primary/10 pb-3">
-                            <span className="text-xs font-semibold text-primary uppercase tracking-wider">
-                              Duration & Fee
-                            </span>
-                            <span className="text-sm font-semibold text-text-navy">
-                              {selectedTherapy.duration} · {formatRupees(selectedFormatPrice)}
-                            </span>
-                          </div>
+                      {selectedDuration && selectedFormatPrice !== undefined && (
+                        <div className="flex justify-between border-b border-primary/10 pb-3">
+                          <span className="text-xs font-semibold text-primary uppercase tracking-wider">
+                            Duration & Fee
+                          </span>
+                          <span className="text-sm font-semibold text-text-navy">
+                            {selectedDuration} · {formatRupees(selectedFormatPrice)}
+                          </span>
+                        </div>
                       )}
                       <div className="flex justify-between border-b border-primary/10 pb-3">
                         <span className="text-xs font-semibold text-primary uppercase tracking-wider">Date & Time</span>
                         <span className="text-sm font-semibold text-text-navy">
-                          {formData.date} at {formData.time}
+                          {formData.date} at{" "}
+                          {formatSlotTime(
+                            formData.time,
+                            slotsForSelectedDate?.timezone ?? "Asia/Kolkata"
+                          )}
+                          {slotsForSelectedDate?.timezone
+                            ? ` (${slotsForSelectedDate.timezone})`
+                            : ""}
                         </span>
                       </div>
                       <div className="flex justify-between border-b border-primary/10 pb-3">
@@ -771,6 +888,7 @@ export default function BookingForm({ initialService }: { initialService?: strin
               )}
             </div>
           </form>
+          )}
         </div>
       </div>
     </div>
