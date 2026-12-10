@@ -5,8 +5,8 @@ export const therapyServices = [
     description: "One-on-one sessions for personal growth and healing.",
     duration: "1 hour",
     durationMinutes: 60,
-    onlinePrice: 3200,
-    inPersonPrice: 3400,
+    onlinePrice: 3000,
+    inPersonPrice: 3200,
   },
   {
     id: "couples",
@@ -27,6 +27,12 @@ export const therapyServices = [
     inPersonPrice: 4200,
   },
 ] as const;
+
+export const oneOnOneSupervision = {
+  duration: "45 minutes",
+  durationMinutes: 45,
+  onlinePrice: 1500,
+} as const;
 
 export type TherapyServiceId = (typeof therapyServices)[number]["id"];
 
